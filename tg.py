@@ -81,7 +81,10 @@ def download(file_id, size, dst):
     c = TelegramClient(StringSession(), int(API_ID), API_HASH)
     c.start(bot_token=BOT)
     try:
-        c.download_media(utils.resolve_bot_file_id(file_id), file=dst)
+        media = utils.resolve_bot_file_id(file_id)
+        print('media', type(media).__name__, 'size', getattr(media, 'size', None), 'refl', len(getattr(media, 'file_reference', b'') or b''))
+        res = c.download_media(media, file=dst)
+        print('download result', res, os.path.exists(dst) and os.path.getsize(dst))
     finally:
         c.disconnect()
     if not os.path.exists(dst) or os.path.getsize(dst) == 0: raise RuntimeError('download failed')
