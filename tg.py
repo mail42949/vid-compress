@@ -126,7 +126,10 @@ def handle(m, cfg):
         insize = os.path.getsize('in.bin')
         if mode in ('off', 'both'):
             lines.append('🎬 فایل اصلی (%s MB):\n%s' % (mb(insize), publish('in.bin', name, '', name, sender)))
-        if mode in ('only', 'both'):
+        tgt = int(cfg['target_mb']) * 1048576
+        if mode == 'only' and insize <= tgt * 1.2:
+            lines.append('🎬 فایل از قبل کم‌حجم است (%s MB):\n%s' % (mb(insize), publish('in.bin', name, '', name, sender)))
+        elif mode in ('only', 'both') and insize > tgt * 1.2:
             ensure_ffmpeg()
             small = run.compress('in.bin', 'out.mp4', int(cfg['target_mb']))
             lines.append('📉 نسخه‌ی کم‌حجم (%s MB):\n%s' % (mb(small), publish('out.mp4', base + '.mp4', 'small', base + ' (کم‌حجم).mp4', sender)))
