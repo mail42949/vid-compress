@@ -133,6 +133,8 @@ def handle(m, cfg):
             ensure_ffmpeg()
             small = run.compress('in.bin', 'out.mp4', int(cfg['target_mb']))
             lines.append('📉 نسخه‌ی کم‌حجم (%s MB):\n%s' % (mb(small), publish('out.mp4', base + '.mp4', 'small', base + ' (کم‌حجم).mp4', sender)))
+        if cfg.get('folder_rel'):
+            lines.append('📁 پوشه‌ی «%s»:\n%s/index.php?view=%s' % (cfg.get('folder_label', ''), SITE, urllib.parse.quote(cfg['folder_rel'])))
         reply(chat, mid, '✅ آپلود شد\n\n' + '\n\n'.join(lines))
     except Exception as e:
         print('error:', type(e).__name__, str(e)[:80])
