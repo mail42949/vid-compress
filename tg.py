@@ -119,7 +119,7 @@ def handle(m, cfg):
     name = fname or ('video_%d.mp4' % mid)
     if not name.lower().endswith(VIDEO_EXT): name += '.mp4'
     base = os.path.splitext(name)[0]
-    reply(chat, mid, '⏳ دریافت شد، در حال پردازش…')
+    reply(chat, mid, '⏳ ویدیو دریافت شد و در حال پردازش است. بسته به حجم چند دقیقه تا نیم ساعت طول می‌کشد؛ لطفاً دوباره نفرستید، لینک همین‌جا می‌آید.')
     try:
         download(fid, size, 'in.bin')
         mode, lines = cfg['mode'], []
