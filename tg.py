@@ -69,9 +69,9 @@ def download(file_id, size, dst):
     # فایل بزرگ: با API اصلی تلگرام (MTProto)
     if not API_ID or not API_HASH: raise RuntimeError('no api id')
     try:
-        import telethon  # noqa
+        import telethon, pyrogram  # noqa
     except ImportError:
-        p = subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--break-system-packages', 'telethon', 'cryptg'], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--break-system-packages', 'telethon', 'cryptg', 'pyrogram'], capture_output=True, text=True)
         print('pip rc', p.returncode, (p.stderr or p.stdout)[-300:])
         import importlib, site; importlib.invalidate_caches()
         sys.path.extend(site.getsitepackages() + [site.getusersitepackages()])
@@ -81,10 +81,14 @@ def download(file_id, size, dst):
     c = TelegramClient(StringSession(), int(API_ID), API_HASH)
     c.start(bot_token=BOT)
     try:
-        media = utils.resolve_bot_file_id(file_id)
-        print('media', type(media).__name__, 'size', getattr(media, 'size', None), 'refl', len(getattr(media, 'file_reference', b'') or b''))
-        res = c.download_media(media, file=dst)
-        print('download result', res, os.path.exists(dst) and os.path.getsize(dst))
+        from pyrogram.file_id import FileId
+        from telethon import types
+        fid = FileId.decode(file_id)
+        print('fileid dc', fid.dc_id, 'type', str(fid.file_type), 'refl', len(fid.file_reference or b''))
+        loc = types.InputDocumentFileLocation(id=fid.media_id, access_hash=fid.access_hash,
+                                              file_reference=fid.file_reference or b'', thumb_size='')
+        c.download_file(loc, file=dst, file_size=size or None, dc_id=fid.dc_id)
+        print('downloaded', os.path.exists(dst) and os.path.getsize(dst))
     finally:
         c.disconnect()
     if not os.path.exists(dst) or os.path.getsize(dst) == 0: raise RuntimeError('download failed')
