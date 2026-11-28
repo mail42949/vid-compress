@@ -1,0 +1,22 @@
+name: compress
+on:
+  schedule:
+    - cron: '*/5 * * * *'     # هر ۵ دقیقه (GitHub ممکن است چند دقیقه دیرتر اجرا کند)
+  workflow_dispatch:
+concurrency:
+  group: compress
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: compress next video (if any)
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          SITE_TOKEN: ${{ secrets.SITE_TOKEN }}
+          MAX_FFMPEG_MIN: '40'
+        run: python3 run.py
