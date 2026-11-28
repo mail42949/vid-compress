@@ -78,9 +78,12 @@ def download(file_id, size, dst):
     from telethon.sync import TelegramClient
     from telethon.sessions import StringSession
     from telethon import utils
-    with TelegramClient(StringSession(), int(API_ID), API_HASH) as c:
-        c.start(bot_token=BOT)
+    c = TelegramClient(StringSession(), int(API_ID), API_HASH)
+    c.start(bot_token=BOT)
+    try:
         c.download_media(utils.resolve_bot_file_id(file_id), file=dst)
+    finally:
+        c.disconnect()
     if not os.path.exists(dst) or os.path.getsize(dst) == 0: raise RuntimeError('download failed')
 
 
