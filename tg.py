@@ -71,7 +71,8 @@ def download(file_id, size, dst):
     try:
         import telethon  # noqa
     except ImportError:
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'telethon', 'cryptg'], check=True, capture_output=True)
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--break-system-packages', 'telethon', 'cryptg'], check=True, capture_output=True)
+        import importlib; importlib.invalidate_caches()
     from telethon.sync import TelegramClient
     from telethon.sessions import StringSession
     from telethon import utils
