@@ -14,7 +14,7 @@ import os, sys, json, subprocess, time, re, urllib.request, urllib.parse
 SITE = os.environ.get('SOROODIA_URL', 'https://soroodia.com').rstrip('/')
 TOKEN = os.environ.get('SOROODIA_FETCH_TOKEN', '')
 AUDIO_KBPS = 64
-MAX_FFMPEG_SECONDS = 60 * 60
+MAX_FFMPEG_SECONDS = 50 * 60
 
 
 def mask(*vals):
@@ -159,7 +159,7 @@ def compress_video(src, dst, target_mb, dur, src_h):
         if left < 60:
             raise RuntimeError('time budget exhausted')
         cmd = ['ffmpeg', '-y', '-v', 'error', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
-               '-vf', 'scale=-2:%d,format=yuv420p' % h, '-c:v', 'libx264', '-preset', 'veryfast',
+               '-vf', 'scale=-2:%d,format=yuv420p' % h, '-c:v', 'libx264', '-preset', 'superfast',
                '-b:v', '%dk' % vk, '-maxrate', '%dk' % (vk * 1.2), '-bufsize', '%dk' % (vk * 2),
                '-c:a', 'aac', '-b:a', '%dk' % AUDIO_KBPS, '-ac', '2', '-movflags', '+faststart', dst]
         r = run(cmd, timeout=left)
@@ -178,12 +178,12 @@ def upload(local, ftp, rel):
     for base in (ftp['dir'].strip('/'), ''):
         path = (base + '/' + rel).lstrip('/')
         url = 'ftp://%s:%d/%s' % (ftp['host'], ftp['port'], urllib.parse.quote(path))
-        r = run(['curl', '-sS', '--fail', '--ssl', '-k', '--retry', '3', '--retry-delay', '5', '--ftp-pasv',
+        r = run(['curl', '-sS', '--fail', '--ssl', '-k', '--connect-timeout', '30', '--max-time', '1500', '--ftp-pasv',
                  '-u', ftp['user'] + ':' + ftp['pass'], '-T', local, url])
         if r.returncode == 0:
-            return True
+            return 0
         last = r.returncode
-    return False
+    return last or 1
 
 
 def main_run():
@@ -194,6 +194,7 @@ def main_run():
         download(job['src'], 'in.bin')
         size_in = os.path.getsize('in.bin')
         print('input %.1f MB' % (size_in / 1048576))
+        api('progress', id=jid, msg='دریافت شد (%d مگابایت)؛ در حال کم‌حجم شدن' % (size_in // 1048576))
         dur, h, has_v = probe('in.bin')
         if dur <= 0:
             raise RuntimeError('فایل دریافت شد ولی صوت یا تصویر نیست')
@@ -214,12 +215,14 @@ def main_run():
             if r.returncode != 0:
                 raise RuntimeError('تبدیل صوت نشد')
             size = os.path.getsize(out)
-        print('output %.1f MB' % (size / 1048576))
+        print('output %.1f MB, %d s long' % (size / 1048576, dur))
         os.remove('in.bin')
         rel = '%s/%s.%s' % (kind, job['base'], ext)
         print('uploading…')
-        if not upload(out, job['ftp'], rel):
-            raise RuntimeError('آپلود روی سرور دانلود نشد')
+        api('progress', id=jid, msg='کم‌حجم شد (%d مگابایت)؛ در حال آپلود روی سرور دانلود' % (size // 1048576))
+        code = upload(out, job['ftp'], rel)
+        if code:
+            raise RuntimeError('آپلود روی سرور دانلود نشد (کد %d)' % code)
         res = api('done', id=jid, remote=rel, size=size, duration=int(dur))
         if not res.get('ok'):
             raise RuntimeError('سایت نتیجه را نپذیرفت')
