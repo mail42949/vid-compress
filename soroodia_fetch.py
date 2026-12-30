@@ -101,7 +101,7 @@ def download(src, dst):
         if not fid:
             raise DlError('نشانی درایو را نفهمیدم')
         # ۱) gdown
-        r = run(['gdown', '-q', '-O', dst, 'https://drive.google.com/uc?id=' + fid])
+        r = run(['timeout', '3000', 'gdown', '-q', '-O', dst, 'https://drive.google.com/uc?id=' + fid])
         if r.returncode == 0 and os.path.exists(dst) and not looks_html(dst):
             return True
         notes.append('gdown:' + (r.stderr or '').strip().splitlines()[-1][:70] if (r.stderr or '').strip() else 'gdown نشد')
@@ -110,7 +110,7 @@ def download(src, dst):
         # ۲) نشانی مستقیم با تأیید اسکن ویروس
         for url in ('https://drive.usercontent.google.com/download?id=%s&export=download&confirm=t' % fid,
                     'https://drive.google.com/uc?export=download&confirm=t&id=' + fid):
-            r = run(['curl', '-sS', '-L', '--retry', '3', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, url])
+            r = run(['curl', '-sS', '-L', '--connect-timeout', '30', '--max-time', '3000', '--speed-limit', '2000', '--speed-time', '90', '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, url])
             if r.returncode == 0 and os.path.exists(dst):
                 if not looks_html(dst):
                     return True
@@ -121,9 +121,9 @@ def download(src, dst):
         u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
         if 'dl=1' not in u:
             u += ('&' if '?' in u else '?') + 'dl=1'
-    r = run(['curl', '-sS', '-L', '--fail', '--retry', '4', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
+    r = run(['curl', '-sS', '-L', '--fail', '--connect-timeout', '30', '--max-time', '3000', '--speed-limit', '2000', '--speed-time', '90', '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
     if r.returncode != 0 or not os.path.exists(dst):
-        raise DlError('دریافت از لینک نشد (کد %d)' % r.returncode)
+        raise DlError('دریافت از لینک نشد (کد %d%s)' % (r.returncode, '، احتمالاً آن سایت ورود از خارج ایران را بسته است' if r.returncode in (7, 28, 35, 52, 56) else ''))
     if looks_html(dst):
         raise DlError('به‌جای فایل یک صفحه‌ی وب آمد: ' + html_hint(dst))
     return True
