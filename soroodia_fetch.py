@@ -62,17 +62,71 @@ def poll():
     return 0
 
 
+def looks_html(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(512).lstrip().lower()
+        return head.startswith(b'<!doctype html') or head.startswith(b'<html')
+    except Exception:
+        return False
+
+
+def html_hint(path):
+    """عنوان صفحه‌ی وب که به‌جای فایل آمده (برای پیام خطا در پنل، نه در لاگ)"""
+    try:
+        txt = open(path, 'rb').read(60000).decode('utf-8', 'ignore')
+        m = re.search(r'<title>(.*?)</title>', txt, re.S | re.I)
+        t = re.sub(r'\s+', ' ', m.group(1)).strip() if m else ''
+        if 'quota' in txt.lower() or 'too many users' in txt.lower():
+            t = 'سهمیه‌ی دانلود درایو پر شده ' + t
+        return t[:60]
+    except Exception:
+        return ''
+
+
+class DlError(Exception):
+    pass
+
+
+def drive_id(u):
+    m = re.search(r'/file/d/([A-Za-z0-9_-]{10,})', u) or re.search(r'[?&]id=([A-Za-z0-9_-]{10,})', u)
+    return m.group(1) if m else None
+
+
 def download(src, dst):
     u = src.strip()
+    notes = []
     if 'drive.google.com' in u or 'docs.google.com' in u:
-        r = run(['gdown', '--fuzzy', '-q', '-O', dst, u])
-        return r.returncode == 0 and os.path.exists(dst)
+        fid = drive_id(u)
+        if not fid:
+            raise DlError('نشانی درایو را نفهمیدم')
+        # ۱) gdown
+        r = run(['gdown', '-q', '-O', dst, 'https://drive.google.com/uc?id=' + fid])
+        if r.returncode == 0 and os.path.exists(dst) and not looks_html(dst):
+            return True
+        notes.append('gdown:' + (r.stderr or '').strip().splitlines()[-1][:70] if (r.stderr or '').strip() else 'gdown نشد')
+        if os.path.exists(dst):
+            os.remove(dst)
+        # ۲) نشانی مستقیم با تأیید اسکن ویروس
+        for url in ('https://drive.usercontent.google.com/download?id=%s&export=download&confirm=t' % fid,
+                    'https://drive.google.com/uc?export=download&confirm=t&id=' + fid):
+            r = run(['curl', '-sS', '-L', '--retry', '3', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, url])
+            if r.returncode == 0 and os.path.exists(dst):
+                if not looks_html(dst):
+                    return True
+                notes.append('وب:' + html_hint(dst))
+                os.remove(dst)
+        raise DlError('درایو فایل را نداد (' + ' | '.join(n for n in notes if n)[:120] + ')')
     if 'dropbox.com' in u:
         u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
         if 'dl=1' not in u:
             u += ('&' if '?' in u else '?') + 'dl=1'
-    r = run(['curl', '-sS', '-L', '--fail', '--retry', '4', '--retry-delay', '5', '-o', dst, u])
-    return r.returncode == 0 and os.path.exists(dst)
+    r = run(['curl', '-sS', '-L', '--fail', '--retry', '4', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
+    if r.returncode != 0 or not os.path.exists(dst):
+        raise DlError('دریافت از لینک نشد (کد %d)' % r.returncode)
+    if looks_html(dst):
+        raise DlError('به‌جای فایل یک صفحه‌ی وب آمد: ' + html_hint(dst))
+    return True
 
 
 def probe(path):
@@ -137,13 +191,12 @@ def main_run():
     jid = job['id']
     try:
         print('downloading…')
-        if not download(job['src'], 'in.bin'):
-            raise RuntimeError('دریافت از لینک نشد؛ شاید لینک خصوصی است')
+        download(job['src'], 'in.bin')
         size_in = os.path.getsize('in.bin')
         print('input %.1f MB' % (size_in / 1048576))
         dur, h, has_v = probe('in.bin')
         if dur <= 0:
-            raise RuntimeError('فایل صوتی یا تصویری نیست؛ شاید لینک خصوصی است')
+            raise RuntimeError('فایل دریافت شد ولی صوت یا تصویر نیست')
         if has_v:
             kind, ext, out = 'video', 'mp4', 'out.mp4'
             size = 0
@@ -173,7 +226,7 @@ def main_run():
         print('done')
         return 0
     except Exception as e:
-        msg = str(e)[:100]
+        msg = str(e)[:190]
         print('error:', type(e).__name__)
         api('fail', id=jid, msg=msg)
         return 1
