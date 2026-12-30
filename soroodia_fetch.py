@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+گرفتن فایل از لینک برای یک سایت خصوصی — هر ۵ دقیقه از GitHub Actions اجرا می‌شود.
+
+poll : «کار بعدی» را از سایت می‌گیرد و در job.json می‌گذارد (اگر نبود، تمام).
+run  : فایل را از لینک می‌گیرد، ویدیو را به حدود ۳۰ مگابایت می‌رساند (صوت را mp3 می‌کند)،
+       روی سرور دانلود می‌گذارد و به سایت خبر می‌دهد.
+
+این مخزن عمومی است: هیچ رمز، آدرس یا نام فایلی نباید در لاگ چاپ شود.
+همه‌ی مقدارهای حساس قبل از هر کاری mask می‌شوند و فایل‌ها با نام ثابت کار می‌کنند.
+"""
+import os, sys, json, subprocess, time, re, urllib.request, urllib.parse
+
+SITE = os.environ.get('SOROODIA_URL', 'https://soroodia.com').rstrip('/')
+TOKEN = os.environ.get('SOROODIA_FETCH_TOKEN', '')
+AUDIO_KBPS = 64
+MAX_FFMPEG_SECONDS = 60 * 60
+
+
+def mask(*vals):
+    for v in vals:
+        if v:
+            print('::add-mask::' + str(v).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+
+
+def api(action, **data):
+    body = urllib.parse.urlencode({'action': action, **data}).encode()
+    req = urllib.request.Request(SITE + '/api/v1/fetch-worker', data=body, headers={
+        'X-Fetch-Token': TOKEN, 'X-Client': 'app', 'Accept': 'application/json', 'User-Agent': 'fetch-worker'})
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode('utf-8'))
+        except Exception:
+            time.sleep(5)
+    return {'ok': False}
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def set_output(k, v):
+    p = os.environ.get('GITHUB_OUTPUT')
+    if p:
+        with open(p, 'a') as f:
+            f.write('%s=%s\n' % (k, v))
+
+
+def poll():
+    if not TOKEN:
+        print('no token'); set_output('has_job', 'false'); return 0
+    resp = api('next')
+    job = (resp.get('data') or {}).get('job') if resp.get('ok') else None
+    if not job:
+        print('no job'); set_output('has_job', 'false'); return 0
+    mask(job['src'], urllib.parse.quote(job['src'], safe=''), job['base'], job['ftp']['host'], job['ftp']['user'], job['ftp']['pass'], job['ftp']['dir'])
+    with open('job.json', 'w') as f:
+        json.dump(job, f)
+    set_output('has_job', 'true')
+    print('job found')
+    return 0
+
+
+def download(src, dst):
+    u = src.strip()
+    if 'drive.google.com' in u or 'docs.google.com' in u:
+        r = run(['gdown', '--fuzzy', '-q', '-O', dst, u])
+        return r.returncode == 0 and os.path.exists(dst)
+    if 'dropbox.com' in u:
+        u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
+        if 'dl=1' not in u:
+            u += ('&' if '?' in u else '?') + 'dl=1'
+    r = run(['curl', '-sS', '-L', '--fail', '--retry', '4', '--retry-delay', '5', '-o', dst, u])
+    return r.returncode == 0 and os.path.exists(dst)
+
+
+def probe(path):
+    r = run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,height:format=duration', '-of', 'json', path])
+    try:
+        j = json.loads(r.stdout or '{}')
+    except Exception:
+        return 0, 0, False
+    streams = j.get('streams') or []
+    has_v = any(s.get('codec_type') == 'video' for s in streams)
+    h = max([int(s.get('height') or 0) for s in streams if s.get('codec_type') == 'video'] or [0])
+    dur = float((j.get('format') or {}).get('duration', 0) or 0)
+    return dur, h, has_v
+
+
+def pick_height(vkbps):
+    for kbps, h in ((1500, 720), (900, 540), (500, 480), (250, 360)):
+        if vkbps >= kbps:
+            return h
+    return 240
+
+
+def compress_video(src, dst, target_mb, dur, src_h):
+    target = target_mb * 1024 * 1024
+    vk = max(60, (target * 0.93 * 8 / dur) / 1000 - AUDIO_KBPS)
+    start = time.time()
+    for _ in range(3):
+        h = min(pick_height(vk), src_h) if src_h else pick_height(vk)
+        left = MAX_FFMPEG_SECONDS - (time.time() - start)
+        if left < 60:
+            raise RuntimeError('time budget exhausted')
+        cmd = ['ffmpeg', '-y', '-v', 'error', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
+               '-vf', 'scale=-2:%d,format=yuv420p' % h, '-c:v', 'libx264', '-preset', 'veryfast',
+               '-b:v', '%dk' % vk, '-maxrate', '%dk' % (vk * 1.2), '-bufsize', '%dk' % (vk * 2),
+               '-c:a', 'aac', '-b:a', '%dk' % AUDIO_KBPS, '-ac', '2', '-movflags', '+faststart', dst]
+        r = run(cmd, timeout=left)
+        if r.returncode != 0:
+            raise RuntimeError('ffmpeg failed')
+        size = os.path.getsize(dst)
+        if size <= target * 1.05:
+            return size
+        vk *= (target * 0.93) / size * 0.97
+    return os.path.getsize(dst)
+
+
+def upload(local, ftp, rel):
+    """rel مثل video/نام.mp4 ؛ اول با مسیر کامل (/www/...) و اگر نشد با مسیر نسبی"""
+    last = None
+    for base in (ftp['dir'].strip('/'), ''):
+        path = (base + '/' + rel).lstrip('/')
+        url = 'ftp://%s:%d/%s' % (ftp['host'], ftp['port'], urllib.parse.quote(path))
+        r = run(['curl', '-sS', '--fail', '--ssl', '-k', '--retry', '3', '--retry-delay', '5', '--ftp-pasv',
+                 '-u', ftp['user'] + ':' + ftp['pass'], '-T', local, url])
+        if r.returncode == 0:
+            return True
+        last = r.returncode
+    return False
+
+
+def main_run():
+    job = json.load(open('job.json'))
+    jid = job['id']
+    try:
+        print('downloading…')
+        if not download(job['src'], 'in.bin'):
+            raise RuntimeError('دریافت از لینک نشد؛ شاید لینک خصوصی است')
+        size_in = os.path.getsize('in.bin')
+        print('input %.1f MB' % (size_in / 1048576))
+        dur, h, has_v = probe('in.bin')
+        if dur <= 0:
+            raise RuntimeError('فایل صوتی یا تصویری نیست؛ شاید لینک خصوصی است')
+        if has_v:
+            kind, ext, out = 'video', 'mp4', 'out.mp4'
+            size = 0
+            if size_in <= job['target_mb'] * 1024 * 1024:
+                # از قبل کم‌حجم است: فقط بسته‌بندی دوباره (بدون افت کیفیت)؛ اگر نشد، مثل بقیه فشرده می‌شود
+                r = run(['ffmpeg', '-y', '-v', 'error', '-i', 'in.bin', '-c', 'copy', '-movflags', '+faststart', out], timeout=900)
+                if r.returncode == 0 and os.path.exists(out):
+                    size = os.path.getsize(out)
+            if not size:
+                print('compressing…')
+                size = compress_video('in.bin', out, job['target_mb'], dur, h)
+        else:
+            kind, ext, out = 'audio', 'mp3', 'out.mp3'
+            r = run(['ffmpeg', '-y', '-v', 'error', '-i', 'in.bin', '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', out], timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError('تبدیل صوت نشد')
+            size = os.path.getsize(out)
+        print('output %.1f MB' % (size / 1048576))
+        os.remove('in.bin')
+        rel = '%s/%s.%s' % (kind, job['base'], ext)
+        print('uploading…')
+        if not upload(out, job['ftp'], rel):
+            raise RuntimeError('آپلود روی سرور دانلود نشد')
+        res = api('done', id=jid, remote=rel, size=size, duration=int(dur))
+        if not res.get('ok'):
+            raise RuntimeError('سایت نتیجه را نپذیرفت')
+        print('done')
+        return 0
+    except Exception as e:
+        msg = str(e)[:100]
+        print('error:', type(e).__name__)
+        api('fail', id=jid, msg=msg)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(poll() if (len(sys.argv) > 1 and sys.argv[1] == 'poll') else main_run())

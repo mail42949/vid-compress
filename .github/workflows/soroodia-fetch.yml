@@ -1,0 +1,31 @@
+name: soroodia-fetch
+on:
+  schedule:
+    - cron: '*/5 * * * *'     # هر ۵ دقیقه (GitHub ممکن است چند دقیقه دیرتر اجرا کند)
+  workflow_dispatch:
+concurrency:
+  group: soroodia-fetch
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: check for a job
+        id: poll
+        env:
+          SOROODIA_FETCH_TOKEN: ${{ secrets.SOROODIA_FETCH_TOKEN }}
+        run: python3 soroodia_fetch.py poll
+      - name: install tools
+        if: steps.poll.outputs.has_job == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q gdown
+      - name: fetch, compress, upload
+        if: steps.poll.outputs.has_job == 'true'
+        env:
+          SOROODIA_FETCH_TOKEN: ${{ secrets.SOROODIA_FETCH_TOKEN }}
+        run: python3 soroodia_fetch.py run
