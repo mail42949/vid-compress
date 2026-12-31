@@ -192,7 +192,7 @@ CF_MODELS = ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/meta/llama-3.2-11b-
 CF_PROMPT = ('این تصویر یک فریم از یک نماهنگ سرود فارسی است. فقط اگر روی تصویر اسم افراد همراه با عنوان نقش‌شان '
              '(مثلاً «شاعر: علی رضایی» یا «تدوین: حسن احمدی») واقعاً نوشته شده، آن‌ها را بخوان. '
              'خروجی فقط یک JSON به این شکل باشد: {"people":[{"role":"...","name":"..."}]}. '
-             'فقط چیزی را بنویس که روی تصویر نوشته شده است؛ حدس نزن و فهرست نقش‌ها را از خودت نساز. '
+             'اگر چند نفر کنار هم نوشته شده‌اند، هر نفر را در یک ورودی جدا بنویس. فقط چیزی را بنویس که روی تصویر نوشته شده است؛ حدس نزن و فهرست نقش‌ها را از خودت نساز. '
              'اگر اسم و نقشی نوشته نشده فقط بنویس: {"people":[]}')
 ROLE_WORDS = ['شاعر', 'آهنگساز', 'آهنگسازی', 'تنظیم', 'تنظیمگر', 'خواننده', 'تدوین', 'تدوینگر', 'تصویربردار', 'تصویربرداری', 'فیلمبردار',
               'فیلمبرداری', 'کارگردان', 'کارگردانی', 'تهیهکننده', 'تهیه', 'نویسنده', 'فیلمنامه', 'سناریو', 'مدیر', 'سرپرست', 'طراح', 'طراحی',
@@ -307,6 +307,21 @@ def parse_people(txt):
     return out
 
 
+def expand_roles(txt, pairs):
+    """اگر مدل یک ورودی با دو نقش و دو نام داد (مثلاً «سرپرست و مدیر تولید» با «الف و ب») نقش‌ها را به ترتیب جفت می‌کنیم"""
+    out = []
+    groups = {}
+    for role, name in pairs:
+        groups.setdefault(role, []).append(name)
+    for role, names in groups.items():
+        roles = [r.strip() for r in re.split(r'\s+و\s+', role) if r.strip()]
+        if len(roles) > 1 and len(roles) == len(names):
+            out += list(zip(roles, names))
+        else:
+            out += [(role, n) for n in names]
+    return out
+
+
 def good_pair(role, name):
     if not role or not name or len(name) < 3 or len(name) > 40 or len(role) > 40:
         return False
@@ -332,7 +347,12 @@ def read_credits(ai, src, dur):
             if errs >= 2 and not by_name:
                 return '', 'هوش مصنوعی خطا داد: ' + last
             continue
+        pairs = []
         for role, name in parse_people(txt):
+            for one in re.split(r'\s+و\s+|[،,/]\s*', name or ''):
+                pairs.append((role, one.strip()))
+        # «سرپرست و مدیر تولید: الف و ب» → دو نقش و دو نفر: به ترتیب جفت می‌شوند
+        for role, name in expand_roles(txt, pairs):
             if not good_pair(role, name):
                 continue
             k = norm(name)
@@ -345,6 +365,77 @@ def read_credits(ai, src, dur):
         return '', 'اسمی با نقش روی تصویرها پیدا نشد'
     lines = ['%s: %s' % (' و '.join(by_name[k][1]), by_name[k][0]) for k in order]
     return '\n'.join(lines[:40]), ''
+
+
+IMG_PROMPT = ('این تصویر یک فریم از یک نماهنگ سرود است. برای تصویر شاخص (کاور) چقدر مناسب است؟ '
+              'تصویر باید واضح، زیبا، بدون تاری و بدون حرکت ناگهانی باشد و ترجیحاً آدم‌ها یا صحنه‌ی اصلی نماهنگ دیده شود. '
+              'تصویری که نوشته‌ی بزرگ (اسم عوامل، عنوان، لوگو) یا صفحه‌ی سیاه/سفید دارد مناسب نیست. '
+              'فقط یک JSON بده: {"score": عددی از ۰ تا ۱۰, "text": true یا false (آیا نوشته‌ی بزرگ روی تصویر هست)}')
+
+
+def image_frames(src, dur):
+    """۱۲ فریم از میانه‌ی ویدیو (دور از شروع و پایان که معمولاً اسم عوامل دارند)"""
+    lo, hi = max(8.0, dur * 0.10), max(12.0, dur - 35.0)
+    if hi <= lo:
+        lo, hi = dur * 0.2, dur * 0.8
+    files = []
+    for i in range(12):
+        t = lo + (hi - lo) * i / 11.0
+        f = 'img%d.jpg' % i
+        r = run(['ffmpeg', '-y', '-v', 'error', '-ss', '%.1f' % t, '-i', src, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '2', f], timeout=120)
+        if r.returncode == 0 and os.path.exists(f):
+            files.append(f)
+    return files
+
+
+def score_frame(ai, path):
+    import base64
+    url = 'data:image/jpeg;base64,' + base64.b64encode(open(path, 'rb').read()).decode()
+    payload = {'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': IMG_PROMPT}, {'type': 'image_url', 'image_url': {'url': url}}]}], 'max_tokens': 60}
+    models = [_model['name']] if _model['name'] else CF_MODELS
+    for m in models:
+        res, err = cf_call(ai, m, payload)
+        if err:
+            continue
+        _model['name'] = m
+        resp = ((res or {}).get('result') or {}).get('response')
+        if isinstance(resp, dict):
+            resp = json.dumps(resp)
+        mm = re.search(r'"?score"?\s*[:=]\s*(\d+(?:\.\d+)?)', str(resp or ''))
+        if not mm:
+            return None
+        sc = float(mm.group(1))
+        if re.search(r'"?text"?\s*[:=]\s*"?true', str(resp), re.I):
+            sc -= 4
+        return sc
+    return None
+
+
+def pick_images(ai, src, dur, job):
+    """بهترین فریم را برمی‌گزیند؛ (پوستر افقی ۱۲۸۰×۷۲۰، کاور مربع ۸۰۰×۸۰۰) یا (None, None)"""
+    frames = image_frames(src, dur)
+    best, best_sc = None, None
+    for f in frames:
+        sc = score_frame(ai, f)
+        if sc is not None and (best_sc is None or sc > best_sc):
+            best, best_sc = f, sc
+    if not best or best_sc < 4:
+        for f in frames:
+            os.remove(f)
+        return None, None
+    poster, cover = 'poster_pick.jpg', 'cover_pick.jpg'
+    r1 = run(['ffmpeg', '-y', '-v', 'error', '-i', best, '-vf', 'scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720', '-q:v', '2', poster], timeout=60)
+    r2 = run(['ffmpeg', '-y', '-v', 'error', '-i', best, '-vf', "crop='min(iw,ih)':'min(iw,ih)',scale=800:800", '-q:v', '2', cover], timeout=60)
+    for f in frames:
+        if os.path.exists(f):
+            os.remove(f)
+    if r1.returncode or r2.returncode:
+        return None, None
+    prel = 'poster/%s-p.jpg' % job['base']
+    crel = 'image/%s.jpg' % job['base']
+    if upload(poster, job['ftp'], prel) or upload(cover, job['ftp'], crel):
+        return None, None
+    return crel, prel
 
 
 def main_run():
@@ -365,6 +456,13 @@ def main_run():
                 credits, ai_note = read_credits(job['ai'], 'in.bin', dur)
             except Exception as e:
                 ai_note = 'خواندن عوامل نشد (%s)' % type(e).__name__
+        cover_rel = poster_rel = ''
+        if has_v and job.get('ai'):
+            try:
+                c, p_ = pick_images(job['ai'], 'in.bin', dur, job)
+                cover_rel, poster_rel = c or '', p_ or ''
+            except Exception as e:
+                print('image pick failed', type(e).__name__)
         if has_v:
             kind, ext, out = 'video', 'mp4', 'out.mp4'
             size = 0
@@ -390,7 +488,7 @@ def main_run():
         code = upload(out, job['ftp'], rel)
         if code:
             raise RuntimeError('آپلود روی سرور دانلود نشد (کد %d)' % code)
-        res = api('done', id=jid, remote=rel, size=size, duration=int(dur), credits=credits, ai_note=ai_note)
+        res = api('done', id=jid, remote=rel, size=size, duration=int(dur), credits=credits, ai_note=ai_note, cover=cover_rel, poster=poster_rel)
         d = res.get('data') or {}
         if not res.get('ok') or not d.get('saved'):
             raise RuntimeError('سایت نتیجه را نپذیرفت: ' + str(d.get('err') or 'بی‌پاسخ')[:100])
