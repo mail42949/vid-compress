@@ -327,8 +327,9 @@ def main_run():
         if code:
             raise RuntimeError('آپلود روی سرور دانلود نشد (کد %d)' % code)
         res = api('done', id=jid, remote=rel, size=size, duration=int(dur), credits=credits, ai_note=ai_note)
-        if not res.get('ok'):
-            raise RuntimeError('سایت نتیجه را نپذیرفت')
+        d = res.get('data') or {}
+        if not res.get('ok') or not d.get('saved'):
+            raise RuntimeError('سایت نتیجه را نپذیرفت: ' + str(d.get('err') or 'بی‌پاسخ')[:100])
         print('done')
         return 0
     except Exception as e:
