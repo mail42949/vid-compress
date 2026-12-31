@@ -9,7 +9,7 @@ run  : فایل را از لینک می‌گیرد، ویدیو را به حدو
 این مخزن عمومی است: هیچ رمز، آدرس یا نام فایلی نباید در لاگ چاپ شود.
 همه‌ی مقدارهای حساس قبل از هر کاری mask می‌شوند و فایل‌ها با نام ثابت کار می‌کنند.
 """
-import os, sys, json, subprocess, time, re, urllib.request, urllib.parse
+import os, sys, json, subprocess, time, re, urllib.request, urllib.parse, urllib.error
 
 SITE = os.environ.get('SOROODIA_URL', 'https://soroodia.com').rstrip('/')
 TOKEN = os.environ.get('SOROODIA_FETCH_TOKEN', '')
@@ -54,6 +54,8 @@ def poll():
     job = (resp.get('data') or {}).get('job') if resp.get('ok') else None
     if not job:
         print('no job'); set_output('has_job', 'false'); return 0
+    if job.get('ai'):
+        mask(job['ai']['account'], job['ai']['token'])
     mask(job['src'], urllib.parse.quote(job['src'], safe=''), job['base'], job['ftp']['host'], job['ftp']['user'], job['ftp']['pass'], job['ftp']['dir'])
     with open('job.json', 'w') as f:
         json.dump(job, f)
@@ -186,6 +188,101 @@ def upload(local, ftp, rel):
     return last or 1
 
 
+CF_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct'
+CF_PROMPT = ('این تصویر یک فریم از ابتدا یا انتهای یک نماهنگ سرود فارسی است. '
+             'اگر روی تصویر اسم عوامل (مثل شاعر، آهنگساز، تنظیم، خواننده، تدوین، تصویربردار، کارگردان، تهیه‌کننده، گروه) نوشته شده، '
+             'فقط همان‌ها را خط‌به‌خط و دقیقاً به شکل «نقش: نام» بنویس. هر چه روی تصویر نیست ننویس و حدس نزن. '
+             'اگر اسمی نوشته نشده فقط بنویس: هیچ')
+
+
+def frame_times(dur):
+    ts = [2, 5, 8] + [dur - x for x in (28, 22, 16, 10, 5, 2)]
+    out = []
+    for t in ts:
+        t = max(0.5, min(t, dur - 0.5))
+        if all(abs(t - o) > 1.5 for o in out):
+            out.append(t)
+    return out
+
+
+def extract_frames(src, dur):
+    files = []
+    for i, t in enumerate(frame_times(dur)):
+        f = 'frame%d.jpg' % i
+        r = run(['ffmpeg', '-y', '-v', 'error', '-ss', '%.1f' % t, '-i', src, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', f], timeout=120)
+        if r.returncode == 0 and os.path.exists(f):
+            files.append(f)
+    return files
+
+
+def cf_call(ai, payload):
+    import base64
+    req = urllib.request.Request(
+        'https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s' % (ai['account'], CF_MODEL),
+        data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer ' + ai['token'], 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode('utf-8')), None
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode('utf-8'))
+            err = '; '.join(str(x.get('message', '')) for x in body.get('errors', []))[:120]
+        except Exception:
+            err = ''
+        return None, 'HTTP %d %s' % (e.code, err)
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def read_frame(ai, path):
+    import base64
+    b64 = base64.b64encode(open(path, 'rb').read()).decode()
+    url = 'data:image/jpeg;base64,' + b64
+    payload = {'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': CF_PROMPT}, {'type': 'image_url', 'image_url': {'url': url}}]}], 'max_tokens': 300}
+    res, err = cf_call(ai, payload)
+    if err and 'agree' in err.lower():
+        cf_call(ai, {'prompt': 'agree'})          # یک‌بار پذیرش مجوز مدل
+        res, err = cf_call(ai, payload)
+    if err:
+        # روش دوم ورودی تصویر
+        payload2 = {'messages': [{'role': 'user', 'content': CF_PROMPT}], 'image': url, 'max_tokens': 300}
+        res2, err2 = cf_call(ai, payload2)
+        if err2:
+            return None, err
+        res, err = res2, None
+    r = (res or {}).get('result') or {}
+    return (r.get('response') or ''), None
+
+
+def read_credits(ai, src, dur):
+    """خط‌های «نقش: نام» از چند فریم؛ (متن، یادداشت برای پنل)"""
+    frames = extract_frames(src, dur)
+    if not frames:
+        return '', 'فریمی از ویدیو گرفته نشد'
+    seen, lines, errs = set(), [], 0
+    for f in frames:
+        txt, err = read_frame(ai, f)
+        os.remove(f)
+        if err:
+            errs += 1
+            last = err
+            if errs >= 2 and not lines:
+                return '', 'هوش مصنوعی خطا داد: ' + last
+            continue
+        for l in (txt or '').splitlines():
+            l = re.sub(r'^[\-•*\d.\s]+', '', l).strip().strip('*').strip()
+            if not re.match(r'^[^:：]{2,30}[:：]\s*\S', l):
+                continue
+            key = re.sub(r'\s+', '', l)
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(l)
+    if not lines:
+        return '', 'اسمی روی تصویرها پیدا نشد'
+    return '\n'.join(lines[:40]), ''
+
+
 def main_run():
     job = json.load(open('job.json'))
     jid = job['id']
@@ -198,6 +295,12 @@ def main_run():
         dur, h, has_v = probe('in.bin')
         if dur <= 0:
             raise RuntimeError('فایل دریافت شد ولی صوت یا تصویر نیست')
+        credits, ai_note = '', ''
+        if has_v and job.get('ai'):
+            try:
+                credits, ai_note = read_credits(job['ai'], 'in.bin', dur)
+            except Exception as e:
+                ai_note = 'خواندن عوامل نشد (%s)' % type(e).__name__
         if has_v:
             kind, ext, out = 'video', 'mp4', 'out.mp4'
             size = 0
@@ -223,7 +326,7 @@ def main_run():
         code = upload(out, job['ftp'], rel)
         if code:
             raise RuntimeError('آپلود روی سرور دانلود نشد (کد %d)' % code)
-        res = api('done', id=jid, remote=rel, size=size, duration=int(dur))
+        res = api('done', id=jid, remote=rel, size=size, duration=int(dur), credits=credits, ai_note=ai_note)
         if not res.get('ok'):
             raise RuntimeError('سایت نتیجه را نپذیرفت')
         print('done')
