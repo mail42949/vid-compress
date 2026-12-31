@@ -490,7 +490,7 @@ def read_credits(ai, src, dur):
             continue
         pairs = []
         for role, name in parse_people(txt):
-            for one in re.split(r'\s+و\s+|[،,/]\s*', name or ''):
+            for one in re.split(r'\s+و\s+|\s+[-–—]\s+|[،,/]\s*', name or ''):
                 pairs.append((role, one.strip()))
         # «سرپرست و مدیر تولید: الف و ب» → دو نقش و دو نفر: به ترتیب جفت می‌شوند
         for role, name in expand_roles(txt, pairs):
