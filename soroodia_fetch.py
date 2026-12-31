@@ -188,11 +188,25 @@ def upload(local, ftp, rel):
     return last or 1
 
 
-CF_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct'
-CF_PROMPT = ('این تصویر یک فریم از ابتدا یا انتهای یک نماهنگ سرود فارسی است. '
-             'اگر روی تصویر اسم عوامل (مثل شاعر، آهنگساز، تنظیم، خواننده، تدوین، تصویربردار، کارگردان، تهیه‌کننده، گروه) نوشته شده، '
-             'فقط همان‌ها را خط‌به‌خط و دقیقاً به شکل «نقش: نام» بنویس. هر چه روی تصویر نیست ننویس و حدس نزن. '
-             'اگر اسمی نوشته نشده فقط بنویس: هیچ')
+CF_MODELS = ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/meta/llama-3.2-11b-vision-instruct']
+CF_PROMPT = ('این تصویر یک فریم از یک نماهنگ سرود فارسی است. فقط اگر روی تصویر اسم افراد همراه با عنوان نقش‌شان '
+             '(مثلاً «شاعر: علی رضایی» یا «تدوین: حسن احمدی») واقعاً نوشته شده، آن‌ها را بخوان. '
+             'خروجی فقط یک JSON به این شکل باشد: {"people":[{"role":"...","name":"..."}]}. '
+             'فقط چیزی را بنویس که روی تصویر نوشته شده است؛ حدس نزن و فهرست نقش‌ها را از خودت نساز. '
+             'اگر اسم و نقشی نوشته نشده فقط بنویس: {"people":[]}')
+ROLE_WORDS = ['شاعر', 'آهنگساز', 'آهنگسازی', 'تنظیم', 'تنظیمگر', 'خواننده', 'تدوین', 'تدوینگر', 'تصویربردار', 'تصویربرداری', 'فیلمبردار',
+              'فیلمبرداری', 'کارگردان', 'کارگردانی', 'تهیهکننده', 'تهیه', 'نویسنده', 'فیلمنامه', 'سناریو', 'مدیر', 'سرپرست', 'طراح', 'طراحی',
+              'میکس', 'مسترینگ', 'صدابردار', 'صداگذار', 'صدابرداری', 'صداگذاری', 'گریم', 'عکاس', 'دستیار', 'گوینده', 'بازیگر', 'تولید',
+              'انیمیشن', 'جلوههای', 'گرافیک', 'موشنگرافی', 'نریشن', 'هماهنگی', 'مجری', 'ساخت']
+
+
+def norm(t):
+    return re.sub(r'[\s\u200c\-_]+', '', t or '')
+
+
+def is_role(t):
+    n = norm(t)
+    return bool(n) and any(w in n for w in ROLE_WORDS)
 
 
 def frame_times(dur):
@@ -215,10 +229,9 @@ def extract_frames(src, dur):
     return files
 
 
-def cf_call(ai, payload):
-    import base64
+def cf_call(ai, model, payload):
     req = urllib.request.Request(
-        'https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s' % (ai['account'], CF_MODEL),
+        'https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s' % (ai['account'], model),
         data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer ' + ai['token'], 'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -234,24 +247,74 @@ def cf_call(ai, payload):
         return None, type(e).__name__
 
 
+_model = {'name': None}
+
+
 def read_frame(ai, path):
     import base64
     b64 = base64.b64encode(open(path, 'rb').read()).decode()
     url = 'data:image/jpeg;base64,' + b64
-    payload = {'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': CF_PROMPT}, {'type': 'image_url', 'image_url': {'url': url}}]}], 'max_tokens': 300}
-    res, err = cf_call(ai, payload)
-    if err and 'agree' in err.lower():
-        cf_call(ai, {'prompt': 'agree'})          # یک‌بار پذیرش مجوز مدل
-        res, err = cf_call(ai, payload)
-    if err:
-        # روش دوم ورودی تصویر
-        payload2 = {'messages': [{'role': 'user', 'content': CF_PROMPT}], 'image': url, 'max_tokens': 300}
-        res2, err2 = cf_call(ai, payload2)
-        if err2:
-            return None, err
-        res, err = res2, None
-    r = (res or {}).get('result') or {}
-    return (r.get('response') or ''), None
+    payload = {'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': CF_PROMPT}, {'type': 'image_url', 'image_url': {'url': url}}]}], 'max_tokens': 700}
+    models = [_model['name']] if _model['name'] else CF_MODELS
+    last = 'no model'
+    for m in models:
+        res, err = cf_call(ai, m, payload)
+        if err and 'agree' in err.lower():
+            cf_call(ai, m, {'prompt': 'agree'})
+            res, err = cf_call(ai, m, payload)
+        if err:
+            res2, err2 = cf_call(ai, m, {'messages': [{'role': 'user', 'content': CF_PROMPT}], 'image': url, 'max_tokens': 700})
+            if not err2:
+                res, err = res2, None
+        if err:
+            last = err
+            continue
+        _model['name'] = m
+        r = (res or {}).get('result') or {}
+        resp = r.get('response')
+        if isinstance(resp, (dict, list)):
+            resp = json.dumps(resp, ensure_ascii=False)
+        return str(resp or ''), None
+    return None, last
+
+
+def parse_people(txt):
+    """از پاسخ مدل جفت‌های (نقش، نام) را درمی‌آورد؛ اول JSON، بعد خط‌های «نام:/نقش:»"""
+    out = []
+    m = re.search(r'\{.*\}|\[.*\]', txt or '', re.S)
+    if m:
+        try:
+            j = json.loads(m.group(0))
+            lst = j.get('people', []) if isinstance(j, dict) else j
+            for p in lst or []:
+                if isinstance(p, dict):
+                    out.append((str(p.get('role', '')).strip(), str(p.get('name', '')).strip()))
+        except Exception:
+            pass
+    if not out:
+        name = role = ''
+        for l in (txt or '').splitlines():
+            l = l.replace('*', '').strip()
+            mm = re.match(r'^(نام|نقش)\s*[:：]\s*(.+)$', l)
+            if not mm:
+                continue
+            if mm.group(1) == 'نام':
+                name = mm.group(2).strip()
+            else:
+                role = mm.group(2).strip()
+            if name and role:
+                out.append((role, name)); name = role = ''
+    return out
+
+
+def good_pair(role, name):
+    if not role or not name or len(name) < 3 or len(name) > 40 or len(role) > 40:
+        return False
+    if not is_role(role) or is_role(name) or ',' in name or '،' in name or ':' in name:
+        return False
+    if name in ('هیچ', 'نامشخص', 'نام') or len(name.split()) > 5:
+        return False
+    return True
 
 
 def read_credits(ai, src, dur):
@@ -259,27 +322,28 @@ def read_credits(ai, src, dur):
     frames = extract_frames(src, dur)
     if not frames:
         return '', 'فریمی از ویدیو گرفته نشد'
-    seen, lines, errs = set(), [], 0
+    by_name, order, errs, last = {}, [], 0, ''
     for f in frames:
         txt, err = read_frame(ai, f)
         os.remove(f)
         if err:
             errs += 1
             last = err
-            if errs >= 2 and not lines:
+            if errs >= 2 and not by_name:
                 return '', 'هوش مصنوعی خطا داد: ' + last
             continue
-        for l in (txt or '').splitlines():
-            l = re.sub(r'^[\-•*\d.\s]+', '', l).strip().strip('*').strip()
-            if not re.match(r'^[^:：]{2,30}[:：]\s*\S', l):
+        for role, name in parse_people(txt):
+            if not good_pair(role, name):
                 continue
-            key = re.sub(r'\s+', '', l)
-            if key in seen:
-                continue
-            seen.add(key)
-            lines.append(l)
-    if not lines:
-        return '', 'اسمی روی تصویرها پیدا نشد'
+            k = norm(name)
+            if k not in by_name:
+                by_name[k] = [name, []]
+                order.append(k)
+            if norm(role) not in [norm(x) for x in by_name[k][1]]:
+                by_name[k][1].append(role)
+    if not by_name:
+        return '', 'اسمی با نقش روی تصویرها پیدا نشد'
+    lines = ['%s: %s' % (' و '.join(by_name[k][1]), by_name[k][0]) for k in order]
     return '\n'.join(lines[:40]), ''
 
 
