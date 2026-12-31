@@ -103,7 +103,19 @@ def download(src, dst):
         if not fid:
             raise DlError('نشانی درایو را نفهمیدم')
         # ۱) gdown
-        r = run(['timeout', '3000', 'gdown', '-q', '-O', dst, 'https://drive.google.com/uc?id=' + fid])
+        import threading
+        stop = {'v': False}
+
+        def watch():
+            while not stop['v']:
+                time.sleep(9)
+                if os.path.exists(dst):
+                    report('دانلود از درایو: %s مگابایت' % fa(mb(os.path.getsize(dst))), 1)
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            r = run(['timeout', '3000', 'gdown', '-q', '-O', dst, 'https://drive.google.com/uc?id=' + fid])
+        finally:
+            stop['v'] = True
         if r.returncode == 0 and os.path.exists(dst) and not looks_html(dst):
             return True
         notes.append('gdown:' + (r.stderr or '').strip().splitlines()[-1][:70] if (r.stderr or '').strip() else 'gdown نشد')
@@ -123,12 +135,124 @@ def download(src, dst):
         u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
         if 'dl=1' not in u:
             u += ('&' if '?' in u else '?') + 'dl=1'
-    r = run(['curl', '-sS', '-L', '--fail', '--connect-timeout', '30', '--max-time', '3000', '--speed-limit', '2000', '--speed-time', '90', '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
+    if have_aria():
+        report('شروع دانلود با چند اتصال هم‌زمان…', 0)
+        if aria_download(u, dst) and not looks_html(dst):
+            return True
+        for f in (dst, dst + '.aria2'):
+            if os.path.exists(f):
+                os.remove(f)
+        report('دانلود چنداتصالی نشد؛ روش ساده امتحان می‌شود…', 0)
+    r = curl_download(u, dst)
     if r.returncode != 0 or not os.path.exists(dst):
         raise DlError('دریافت از لینک نشد (کد %d%s)' % (r.returncode, '، احتمالاً آن سایت ورود از خارج ایران را بسته است' if r.returncode in (7, 28, 35, 52, 56) else ''))
     if looks_html(dst):
         raise DlError('به‌جای فایل یک صفحه‌ی وب آمد: ' + html_hint(dst))
     return True
+
+
+JID = {'id': 0, 'last': 0.0, 'msg': ''}
+
+
+def report(msg, every=9):
+    """پیام پیشرفت را (حداکثر هر چند ثانیه یک‌بار) به سایت می‌فرستد"""
+    now = time.time()
+    if not JID['id'] or msg == JID['msg'] or now - JID['last'] < every:
+        return
+    JID['last'], JID['msg'] = now, msg
+    api('progress', id=JID['id'], msg=msg[:180])
+
+
+def mb(n):
+    return '%.0f' % (n / 1048576.0)
+
+
+def fa(n):
+    return str(n).translate(str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹'))
+
+
+def run_watch(cmd, timeout, on_chunk):
+    """فرمان را اجرا می‌کند و خروجی (stdout+stderr) را تکه‌تکه به on_chunk می‌دهد؛ (کد برگشتی، آخرین متن)"""
+    import select
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    start, tail = time.time(), ''
+    while True:
+        if time.time() - start > timeout:
+            p.kill()
+            p.wait()
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        r, _, _ = select.select([p.stdout], [], [], 2)
+        if r:
+            data = os.read(p.stdout.fileno(), 65536)
+            if not data:
+                break
+            txt = data.decode('utf-8', 'replace')
+            tail = (tail + txt)[-3000:]
+            try:
+                on_chunk(tail)
+            except Exception:
+                pass
+        elif p.poll() is not None:
+            break
+    p.wait()
+    return p.returncode, tail
+
+
+def content_length(u):
+    r = run(['curl', '-sIL', '--connect-timeout', '20', '--max-time', '40', '-A', 'Mozilla/5.0', u])
+    n = 0
+    for m in re.finditer(r'(?im)^content-length:\s*(\d+)', r.stdout or ''):
+        n = int(m.group(1))
+    return n
+
+
+def have_aria():
+    return subprocess.run(['which', 'aria2c'], capture_output=True).returncode == 0
+
+
+def aria_download(u, dst):
+    """دانلود با ۱۶ اتصال هم‌زمان؛ درصد و سرعت زنده گزارش می‌شود. True اگر شد"""
+    def on_chunk(t):
+        m = None
+        for m in re.finditer(r'([\d.]+)((?:[KMG]i)?B)/([\d.]+)((?:[KMG]i)?B)\((\d+)%\).*?DL:([\d.]+)((?:[KMG]i)?B)', t):
+            pass
+        if m:
+            report('دانلود %s٪ (%s %s در هر ثانیه)' % (fa(m.group(5)), fa(m.group(6)), {'KiB': 'کیلوبایت', 'MiB': 'مگابایت', 'GiB': 'گیگابایت'}.get(m.group(7), m.group(7))))
+    cmd = ['aria2c', '-x16', '-s16', '-k1M', '--file-allocation=none', '--max-tries=3', '--retry-wait=5', '--connect-timeout=30', '--timeout=60',
+           '--lowest-speed-limit=2K', '--summary-interval=5', '--console-log-level=error', '--download-result=hide', '--allow-overwrite=true',
+           '--auto-file-renaming=false', '-U', 'Mozilla/5.0', '-d', '.', '-o', dst, u]
+    try:
+        code, _ = run_watch(cmd, 3000, on_chunk)
+    except subprocess.TimeoutExpired:
+        code = 1
+    return code == 0 and os.path.exists(dst) and not os.path.exists(dst + '.aria2')
+
+
+def curl_download(u, dst):
+    total = content_length(u)
+    stop = {'v': False}
+
+    def watch():
+        last, t0 = 0, time.time()
+        while not stop['v']:
+            time.sleep(9)
+            if os.path.exists(dst):
+                cur = os.path.getsize(dst)
+                sp = (cur - last) / 9.0
+                last = cur
+                if total:
+                    report('دانلود %s٪ (%s مگابایت از %s)' % (fa(int(cur * 100 / total)), fa(mb(cur)), fa(mb(total))), 1)
+                else:
+                    report('دانلود شد: %s مگابایت' % fa(mb(cur)), 1)
+    import threading
+    th = threading.Thread(target=watch, daemon=True)
+    th.start()
+    try:
+        r = run(['curl', '-sS', '-L', '--fail', '--connect-timeout', '30', '--max-time', '3000', '--speed-limit', '2000', '--speed-time', '90',
+                 '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
+    finally:
+        stop['v'] = True
+    return r
 
 
 def probe(path):
@@ -164,8 +288,15 @@ def compress_video(src, dst, target_mb, dur, src_h):
                '-vf', 'scale=-2:%d,format=yuv420p' % h, '-c:v', 'libx264', '-preset', 'superfast',
                '-b:v', '%dk' % vk, '-maxrate', '%dk' % (vk * 1.2), '-bufsize', '%dk' % (vk * 2),
                '-c:a', 'aac', '-b:a', '%dk' % AUDIO_KBPS, '-ac', '2', '-movflags', '+faststart', dst]
-        r = run(cmd, timeout=left)
-        if r.returncode != 0:
+        cmd[4:4] = ['-progress', 'pipe:1', '-nostats']
+
+        def on_chunk(t):
+            ms = re.findall(r'out_time_(?:us|ms)=(\d+)', t)
+            if ms and dur:
+                done = int(ms[-1]) / 1e6
+                report('کم‌حجم کردن %s٪' % fa(min(99, int(done * 100 / dur))))
+        code, _ = run_watch(cmd, left, on_chunk)
+        if code != 0:
             raise RuntimeError('ffmpeg failed')
         size = os.path.getsize(dst)
         if size <= target * 1.05:
@@ -174,14 +305,24 @@ def compress_video(src, dst, target_mb, dur, src_h):
     return os.path.getsize(dst)
 
 
-def upload(local, ftp, rel):
+def upload(local, ftp, rel, label=False):
     """rel مثل video/نام.mp4 ؛ اول با مسیر کامل (/www/...) و اگر نشد با مسیر نسبی"""
     last = None
     for base in (ftp['dir'].strip('/'), ''):
         path = (base + '/' + rel).lstrip('/')
         url = 'ftp://%s:%d/%s' % (ftp['host'], ftp['port'], urllib.parse.quote(path))
-        r = run(['curl', '-sS', '--fail', '--ssl', '-k', '--connect-timeout', '30', '--max-time', '1500', '--ftp-pasv',
-                 '-u', ftp['user'] + ':' + ftp['pass'], '-T', local, url])
+        def on_chunk(t):
+            m = re.findall(r'(\d+(?:\.\d+)?)%', t)
+            if m and label:
+                report('آپلود روی سرور دانلود %s٪' % fa(int(float(m[-1]))))
+        try:
+            code, _ = run_watch(['curl', '-#', '--fail', '--ssl', '-k', '--connect-timeout', '30', '--max-time', '1500', '--ftp-pasv',
+                                 '-u', ftp['user'] + ':' + ftp['pass'], '-T', local, url], 1600, on_chunk)
+        except subprocess.TimeoutExpired:
+            code = 28
+        class _R:
+            returncode = code
+        r = _R()
         if r.returncode == 0:
             return 0
         last = r.returncode
@@ -441,6 +582,7 @@ def pick_images(ai, src, dur, job):
 def main_run():
     job = json.load(open('job.json'))
     jid = job['id']
+    JID['id'] = jid
     try:
         print('downloading…')
         download(job['src'], 'in.bin')
@@ -485,7 +627,7 @@ def main_run():
         rel = '%s/%s.%s' % (kind, job['base'], ext)
         print('uploading…')
         api('progress', id=jid, msg='کم‌حجم شد (%d مگابایت)؛ در حال آپلود روی سرور دانلود' % (size // 1048576))
-        code = upload(out, job['ftp'], rel)
+        code = upload(out, job['ftp'], rel, True)
         if code:
             raise RuntimeError('آپلود روی سرور دانلود نشد (کد %d)' % code)
         res = api('done', id=jid, remote=rel, size=size, duration=int(dur), credits=credits, ai_note=ai_note, cover=cover_rel, poster=poster_rel)

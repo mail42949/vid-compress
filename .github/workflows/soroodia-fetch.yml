@@ -22,7 +22,7 @@ jobs:
       - name: install tools
         if: steps.poll.outputs.has_job == 'true'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
           pip install -q gdown
       - name: fetch, compress, upload
         if: steps.poll.outputs.has_job == 'true'
