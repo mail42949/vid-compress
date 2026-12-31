@@ -135,17 +135,38 @@ def download(src, dst):
         u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
         if 'dl=1' not in u:
             u += ('&' if '?' in u else '?') + 'dl=1'
-    if have_aria():
-        report('شروع دانلود با چند اتصال هم‌زمان…', 0)
-        if aria_download(u, dst) and not looks_html(dst):
-            return True
-        for f in (dst, dst + '.aria2'):
-            if os.path.exists(f):
-                os.remove(f)
-        report('دانلود چنداتصالی نشد؛ روش ساده امتحان می‌شود…', 0)
-    r = curl_download(u, dst)
-    if r.returncode != 0 or not os.path.exists(dst):
-        raise DlError('دریافت از لینک نشد (کد %d%s)' % (r.returncode, '، احتمالاً آن سایت ورود از خارج ایران را بسته است' if r.returncode in (7, 28, 35, 52, 56) else ''))
+    host = re.match(r'(https?://[^/]+)/', u + '/')
+    ref = (host.group(1) + '/') if host else ''
+    variants = [u]
+    if '?' not in u:
+        variants.append(u + '?play')      # بعضی سایت‌ها (مثل uupload) نشانی پخش را با ?play می‌دهند
+    last_code, status = 0, 0
+    for v in variants:
+        if have_aria():
+            report('شروع دانلود با چند اتصال هم‌زمان…', 0)
+            if aria_download(v, dst, ref) and not looks_html(dst):
+                return True
+            for f in (dst, dst + '.aria2'):
+                if os.path.exists(f):
+                    os.remove(f)
+            report('دانلود چنداتصالی نشد؛ روش ساده امتحان می‌شود…', 0)
+        r = curl_download(v, dst, ref)
+        if r.returncode == 0 and os.path.exists(dst):
+            if not looks_html(dst):
+                return True
+            raise DlError('به‌جای فایل یک صفحه‌ی وب آمد: ' + html_hint(dst))
+        last_code = r.returncode
+        h = run(['curl', '-sI', '-L', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '20', '--max-time', '40', '-A', 'Mozilla/5.0', '-e', ref, v])
+        try:
+            status = int((h.stdout or '0').strip())
+        except ValueError:
+            status = 0
+        if os.path.exists(dst):
+            os.remove(dst)
+    why = {404: 'فایل روی آن سایت پیدا نمی‌شود (پاک شده یا نشانی اشتباه است)', 403: 'آن سایت اجازه‌ی دانلود نمی‌دهد (لینک خصوصی یا منقضی)', 401: 'آن سایت رمز می‌خواهد'}.get(status, '')
+    if not why and last_code in (7, 28, 35, 52, 56):
+        why = 'احتمالاً آن سایت ورود از خارج ایران را بسته است'
+    raise DlError('دریافت از لینک نشد (کد %d، پاسخ سایت %d%s)' % (last_code, status, '؛ ' + why if why else ''))
     if looks_html(dst):
         raise DlError('به‌جای فایل یک صفحه‌ی وب آمد: ' + html_hint(dst))
     return True
@@ -210,7 +231,7 @@ def have_aria():
     return subprocess.run(['which', 'aria2c'], capture_output=True).returncode == 0
 
 
-def aria_download(u, dst):
+def aria_download(u, dst, ref=''):
     """دانلود با ۱۶ اتصال هم‌زمان؛ درصد و سرعت زنده گزارش می‌شود. True اگر شد"""
     def on_chunk(t):
         m = None
@@ -220,7 +241,7 @@ def aria_download(u, dst):
             report('دانلود %s٪ (%s %s در هر ثانیه)' % (fa(m.group(5)), fa(m.group(6)), {'KiB': 'کیلوبایت', 'MiB': 'مگابایت', 'GiB': 'گیگابایت'}.get(m.group(7), m.group(7))))
     cmd = ['aria2c', '-x16', '-s16', '-k1M', '--file-allocation=none', '--max-tries=3', '--retry-wait=5', '--connect-timeout=30', '--timeout=60',
            '--lowest-speed-limit=2K', '--summary-interval=5', '--console-log-level=error', '--download-result=hide', '--allow-overwrite=true',
-           '--auto-file-renaming=false', '-U', 'Mozilla/5.0', '-d', '.', '-o', dst, u]
+           '--auto-file-renaming=false', '-U', 'Mozilla/5.0'] + (['--referer=' + ref] if ref else []) + ['-d', '.', '-o', dst, u]
     try:
         code, _ = run_watch(cmd, 3000, on_chunk)
     except subprocess.TimeoutExpired:
@@ -228,7 +249,7 @@ def aria_download(u, dst):
     return code == 0 and os.path.exists(dst) and not os.path.exists(dst + '.aria2')
 
 
-def curl_download(u, dst):
+def curl_download(u, dst, ref=''):
     total = content_length(u)
     stop = {'v': False}
 
@@ -249,7 +270,7 @@ def curl_download(u, dst):
     th.start()
     try:
         r = run(['curl', '-sS', '-L', '--fail', '--connect-timeout', '30', '--max-time', '3000', '--speed-limit', '2000', '--speed-time', '90',
-                 '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0', '-o', dst, u])
+                 '--retry', '2', '--retry-delay', '5', '-A', 'Mozilla/5.0'] + (['-e', ref] if ref else []) + ['-o', dst, u])
     finally:
         stop['v'] = True
     return r
