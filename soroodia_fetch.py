@@ -688,7 +688,7 @@ def main_run():
         return 0
     except Exception as e:
         msg = str(e)[:190]
-        print('error:', type(e).__name__)
+        print('error:', type(e).__name__, msg)
         api('fail', id=jid, msg=msg)
         return 1
 
