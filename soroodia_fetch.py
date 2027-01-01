@@ -619,8 +619,11 @@ def main_run():
     JID['id'] = jid
     try:
         print('downloading…')
+        if job.get('mode') == 'images':
+            api('progress', id=jid, msg='در حال گرفتن فایل از سرور دانلود')
         download(job['src'], 'in.bin')
         if job.get('mode') == 'images':
+            api('progress', id=jid, msg='در حال خواندن فریم‌ها با هوش مصنوعی')
             # فقط برگزیدن کاور و پوستر از ویدیویی که از قبل روی سرور دانلود است
             dur, h, has_v = probe('in.bin')
             cover_rel = poster_rel = credits = ''
