@@ -131,6 +131,19 @@ def download(src, dst):
                 notes.append('وب:' + html_hint(dst))
                 os.remove(dst)
         raise DlError('درایو فایل را نداد (' + ' | '.join(n for n in notes if n)[:120] + ')')
+    if 'aparat.com' in u:
+        # آپارات: با yt-dlp، کیفیت مناسب (حداکثر ۷۲۰)؛ بعد مثل بقیه کم‌حجم می‌شود
+        import glob
+        for f in glob.glob('aparat_in.*'):
+            os.remove(f)
+        report('دانلود از آپارات…', 0)
+        r = run(['timeout', '1800', 'yt-dlp', '-q', '--no-warnings', '--no-playlist', '-f', 'bv*[height<=720]+ba/b[height<=720]/b', '--merge-output-format', 'mp4', '-o', 'aparat_in.%(ext)s', u])
+        got = [f for f in glob.glob('aparat_in.*') if not f.endswith(('.part', '.ytdl'))]
+        if r.returncode == 0 and got:
+            os.replace(got[0], dst)
+            return True
+        err = ((r.stderr or '').strip().splitlines() or [''])[-1][:110]
+        raise DlError('دانلود از آپارات نشد (%s)' % (err or 'شاید آپارات دسترسی از خارج از ایران را بسته است'))
     if 'dropbox.com' in u:
         u = re.sub(r'([?&])dl=0', r'\1dl=1', u)
         if 'dl=1' not in u:
