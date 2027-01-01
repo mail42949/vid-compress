@@ -607,6 +607,22 @@ def main_run():
     try:
         print('downloading…')
         download(job['src'], 'in.bin')
+        if job.get('mode') == 'images':
+            # فقط برگزیدن کاور و پوستر از ویدیویی که از قبل روی سرور دانلود است
+            dur, h, has_v = probe('in.bin')
+            cover_rel = poster_rel = ''
+            if has_v and dur > 0 and job.get('ai'):
+                try:
+                    c, p_ = pick_images(job['ai'], 'in.bin', dur, job)
+                    cover_rel, poster_rel = c or '', p_ or ''
+                except Exception as e:
+                    print('image pick failed', type(e).__name__)
+            res = api('images', id=jid, cover=cover_rel, poster=poster_rel)
+            d = res.get('data') or {}
+            if not res.get('ok') or not d.get('saved'):
+                raise RuntimeError('سایت نتیجه را نپذیرفت')
+            print('images done')
+            return 0
         size_in = os.path.getsize('in.bin')
         print('input %.1f MB' % (size_in / 1048576))
         api('progress', id=jid, msg='دریافت شد (%d مگابایت)؛ در حال کم‌حجم شدن' % (size_in // 1048576))
